@@ -1,0 +1,19 @@
+# Copy this file to terraform.tfvars and fill in your values.
+# Do NOT commit terraform.tfvars to source control.
+
+project_name = "blog-machine"
+environment  = "dev"
+aws_region   = "us-east-1"
+aws_profile  = "default"
+
+bedrock_model_id = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+
+# Paths to Lambda packages produced by: make package-lambda
+lambda_package_zip_path = "../../../lambda_package.zip"
+layer_zip_path          = "../../../lambda_layer.zip"
+
+# CORS — restrict to your frontend origin in production
+cors_origins = ["http://localhost:5173", "https://your-frontend-domain.com"]
+
+# Set to true to enable weekly EventBridge schedule
+enable_schedule = false

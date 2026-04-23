@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 -c ' *)",
+      "Bash(pip3 install *)",
+      "Bash(python3 -m pytest backend/tests/ -v --tb=short)",
+      "Bash(aws --version)",
+      "Bash(terraform --version)",
+      "Bash(aws sts get-caller-identity *)",
+      "Bash(aws bedrock *)"
+    ]
+  }
+}
