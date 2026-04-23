@@ -4,6 +4,82 @@ A production-minded MVP that uses AWS-native services to orchestrate specialised
 
 ---
 
+## Quickest Way to Use It — Local CLI
+
+No infrastructure deployment required. Calls Amazon Bedrock directly from your machine and writes the blog post as a `.md` file.
+
+**One-time setup:**
+
+```bash
+# 1. Install the only two dependencies
+pip3 install boto3 pydantic
+
+# 2. Enable Bedrock model access in the AWS Console (one-time):
+#    Bedrock → Model access → Enable "Claude 3.7 Sonnet"
+
+# 3. Confirm your AWS credentials are working
+aws sts get-caller-identity
+```
+
+**Generate a blog post:**
+
+```bash
+python3 scripts/generate.py "How AWS Step Functions simplifies distributed systems"
+```
+
+The finished Markdown file lands in `output/<slug>.md`.
+
+**Options:**
+
+```
+python3 scripts/generate.py "<topic>" \
+  --audience "serverless developers" \   # who you're writing for
+  --tone     conversational \            # technical | conversational | executive | tutorial
+  --words    1200 \                      # target word count
+  --output   ~/Desktop/my-post.md \     # custom output path
+  --model    anthropic.claude-3-5-haiku-20241022-v1:0 \  # faster / cheaper model
+  --region   us-east-1 \                # AWS region
+  --profile  my-aws-profile \           # named AWS CLI profile
+  --skip-edit                           # skip the editor pass (faster)
+```
+
+**Example session:**
+
+```
+╔══════════════════════════════════════════════════════╗
+║         AWS Blog Writing Machine — CLI               ║
+╚══════════════════════════════════════════════════════╝
+  Topic    : How AWS Step Functions simplifies distributed systems
+  Audience : AWS solutions architects
+  Tone     : technical
+  Words    : 1,500
+  Model    : anthropic.claude-3-7-sonnet-20250219-v1:0
+  Region   : us-east-1
+
+Stage 1/4  Generate outline
+     Title: Orchestrating Distributed Systems Without the Complexity
+     Sections: 7
+Stage 2/4  Research sources
+     Sources: 5 records
+Stage 3/4  Write draft
+     Draft word count: 1,623
+Stage 4/4  Edit draft
+     Edited word count: 1,548
+
+╔══════════════════════════════════════════════════════╗
+║                      Done                            ║
+╚══════════════════════════════════════════════════════╝
+  Output : output/orchestrating-distributed-systems-without-the-complexity.md
+  Words  : 1,548
+
+  open output/orchestrating-distributed-systems-without-the-complexity.md
+```
+
+> The script uses `boto3` + the Bedrock `converse` API directly — no other
+> AWS services are needed. Your credentials are used only for Bedrock inference.
+
+---
+
 ## What It Does
 
 The AWS Blog Writing Machine accepts a blog topic, audience, and tone via a REST API, then:
