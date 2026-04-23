@@ -58,7 +58,7 @@ See [docs/architecture.md](docs/architecture.md) for the full Mermaid diagram.
 
 **Amazon Bedrock** provides:
 - Managed model inference with no infrastructure to operate
-- Claude 3.5 Sonnet by default — excellent for long-form technical writing
+- Claude 3.7 Sonnet by default — excellent for long-form technical writing
 - A single API for multiple foundation models if you want to compare
 
 ---
@@ -82,7 +82,7 @@ See [docs/architecture.md](docs/architecture.md) for the full Mermaid diagram.
 │   ├── repositories/            DynamoDB and S3 access layers
 │   ├── models/                  Pydantic domain models and API schemas
 │   ├── prompts/                 Versioned prompt files (one per agent)
-│   ├── lambda/handlers/         Lambda handler entry points (one per stage)
+│   ├── handlers/handlers/       Lambda handler entry points (one per stage)
 │   └── tests/                   Unit and integration tests
 │
 ├── infra/
@@ -178,45 +178,309 @@ make seed
 
 ---
 
-## Terraform Deployment
+## AWS Deployment
 
-### First-Time Setup
+### Prerequisites
 
-```bash
-# 1. Package Lambda artefacts
-make package-lambda
+| Tool | Minimum version | Check |
+|------|----------------|-------|
+| AWS CLI | v2 | `aws --version` |
+| Terraform | 1.6+ | `terraform --version` |
+| Python | 3.12+ | `python3 --version` |
+| pip | any | `pip3 --version` |
+| Node.js | 20+ | `node --version` (frontend only) |
 
-# 2. Initialise Terraform
-make tf-init
-
-# 3. Copy and fill in your tfvars
-cp infra/environments/dev/terraform.tfvars.example infra/environments/dev/terraform.tfvars
-# Edit terraform.tfvars: set aws_region, aws_profile, cors_origins
-
-# 4. Plan
-make tf-plan
-
-# 5. Apply (prompts for confirmation)
-make tf-apply
-```
-
-> **Note:** On first apply, the IAM role references the Step Functions ARN.
-> Run `terraform apply` twice if you see a dependency error on the first run,
-> or use `-target=module.step_functions` on the first pass.
-
-### After Deployment
+### Step 1 — Verify AWS credentials
 
 ```bash
-# Show API URL and other outputs
-make tf-output
-
-# Update frontend env to point at the real API
-echo "VITE_API_BASE_URL=<api_endpoint from tf-output>" > frontend/.env.local
-
-# Build frontend
-make frontend-build
-# Deploy frontend/dist/ to S3/CloudFront or your preferred hosting
+aws sts get-caller-identity
 ```
+
+You should see your account ID and assumed role. If not, re-authenticate:
+
+```bash
+# AWS SSO (most common for org accounts)
+aws sso login --profile <your-profile>
+
+# Or configure a named profile
+aws configure --profile blog-machine
+```
+
+All subsequent commands assume the default profile has the right access. Pass
+`--profile <name>` or set `AWS_PROFILE=<name>` to use a specific profile.
+
+---
+
+### Step 2 — Enable Bedrock model access
+
+The agents use Amazon Bedrock. You must enable model access in your AWS account
+**before deploying** — this is a one-time manual step in the console.
+
+1. Open the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/home)
+2. In the left nav, choose **Model access**
+3. Click **Modify model access**
+4. Enable at minimum one of:
+   - **Anthropic → Claude 3.7 Sonnet** (`anthropic.claude-3-7-sonnet-20250219-v1:0`) — recommended
+   - **Anthropic → Claude 3.5 Haiku** (`anthropic.claude-3-5-haiku-20241022-v1:0`) — faster, cheaper
+5. Click **Save changes** and wait for status to show **Access granted** (usually < 2 minutes)
+
+> **Which model?** Claude 3.7 Sonnet produces the highest quality drafts.
+> Claude 3.5 Haiku is faster and cheaper — good for testing the pipeline end-to-end.
+> Both are available in `us-east-1`. Update `bedrock_model_id` in your tfvars accordingly.
+
+To verify access from the CLI:
+
+```bash
+aws bedrock invoke-model \
+  --model-id anthropic.claude-3-7-sonnet-20250219-v1:0 \
+  --body '{"anthropic_version":"bedrock-2023-05-31","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}' \
+  --cli-binary-format raw-in-base64-out \
+  /tmp/bedrock-test.json && echo "✅ Model access confirmed" || echo "❌ Access denied"
+```
+
+---
+
+### Step 3 — Package the Lambda artefacts
+
+From the repository root:
+
+```bash
+bash scripts/package_lambda.sh
+```
+
+This produces two files in the repo root:
+
+| File | Contents |
+|------|----------|
+| `lambda_package.zip` | The `backend/` application code |
+| `lambda_layer.zip` | All Python pip dependencies (deployed as a Lambda Layer) |
+
+Expected output:
+```
+✓ lambda_package.zip created (~2 MB)
+✓ lambda_layer.zip   created (~40 MB)
+```
+
+> The layer ZIP can be large due to packages like `boto3` and `pydantic`.
+> Lambda Layers have a 250 MB unzipped limit — the dependencies here are well within that.
+
+---
+
+### Step 4 — Configure Terraform variables
+
+```bash
+cp infra/environments/dev/terraform.tfvars.example \
+   infra/environments/dev/terraform.tfvars
+```
+
+Open `infra/environments/dev/terraform.tfvars` and set:
+
+```hcl
+project_name = "blog-machine"
+environment  = "dev"
+aws_region   = "us-east-1"
+aws_profile  = "default"   # or your named profile
+
+# Match whatever model you enabled in Step 2
+bedrock_model_id = "anthropic.claude-3-7-sonnet-20250219-v1:0"
+
+# Paths are relative to infra/environments/dev/
+lambda_package_zip_path = "../../../lambda_package.zip"
+layer_zip_path          = "../../../lambda_layer.zip"
+
+# Lock down CORS once you know your frontend URL; use * for initial testing
+cors_origins = ["*"]
+
+enable_schedule = false
+```
+
+> **Do not commit `terraform.tfvars`** — it is already in `.gitignore`.
+
+---
+
+### Step 5 — Initialise Terraform
+
+```bash
+cd infra/environments/dev
+terraform init
+```
+
+Expected: `Terraform has been successfully initialized!`
+
+---
+
+### Step 6 — First apply (two-pass required)
+
+There is a circular reference between the IAM module (which needs the Step
+Functions ARN) and the Step Functions module (which hasn't been created yet on
+a fresh account). Resolve it with a targeted first pass:
+
+**Pass 1 — create Step Functions first:**
+
+```bash
+terraform apply \
+  -var-file=terraform.tfvars \
+  -target=module.dynamodb \
+  -target=module.s3 \
+  -target=module.step_functions \
+  -auto-approve
+```
+
+**Pass 2 — create everything else:**
+
+```bash
+terraform apply -var-file=terraform.tfvars
+```
+
+Type `yes` when prompted. The full apply takes approximately 2–4 minutes.
+
+> On subsequent deploys (e.g. after updating Lambda code) a single
+> `terraform apply -var-file=terraform.tfvars` is sufficient.
+
+---
+
+### Step 7 — Capture the outputs
+
+```bash
+terraform output
+```
+
+You will see something like:
+
+```
+api_endpoint             = "https://abc123xyz.execute-api.us-east-1.amazonaws.com/dev"
+dynamodb_table_name      = "blog-machine-jobs-dev"
+s3_bucket_name           = "blog-machine-artefacts-dev-544382106184"
+state_machine_arn        = "arn:aws:states:us-east-1:544382106184:stateMachine:blog-machine-dev-blog-workflow"
+api_lambda_function_name = "blog-machine-dev-api"
+```
+
+Save the `api_endpoint` — you'll need it for the frontend and for direct API testing.
+
+---
+
+### Step 8 — Smoke-test the API
+
+Replace `<api_endpoint>` with the value from Step 7:
+
+```bash
+API="https://abc123xyz.execute-api.us-east-1.amazonaws.com/dev"
+
+# Health check
+curl "$API/health"
+# Expected: {"status":"ok","service":"blog-writing-machine"}
+
+# Submit a job
+curl -s -X POST "$API/jobs" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "topic": "How AWS Step Functions simplifies distributed systems",
+    "audience": "AWS solutions architects",
+    "tone": "technical",
+    "targetWordCount": 1500
+  }' | python3 -m json.tool
+```
+
+The response will include a `job_id`. Poll it until the workflow progresses:
+
+```bash
+JOB_ID="<job_id from above>"
+
+watch -n 5 "curl -s $API/jobs/$JOB_ID | python3 -m json.tool | grep -E 'status|current_stage'"
+```
+
+The job will move through stages over several minutes (depending on model
+latency) until it reaches `awaiting_approval`.
+
+---
+
+### Step 9 — Approve or reject via the API
+
+When `status` is `awaiting_approval`:
+
+```bash
+# Approve
+curl -s -X POST "$API/jobs/$JOB_ID/approve" \
+  -H "Content-Type: application/json" \
+  -d '{"comment": "Looks great — approved."}' | python3 -m json.tool
+
+# Or reject with feedback
+curl -s -X POST "$API/jobs/$JOB_ID/reject" \
+  -H "Content-Type: application/json" \
+  -d '{"feedback": "Please expand the IAM section with a concrete policy example."}' \
+  | python3 -m json.tool
+```
+
+---
+
+### Step 10 — Download the outputs
+
+Once `status` is `completed`:
+
+```bash
+curl -s "$API/jobs/$JOB_ID/outputs" | python3 -m json.tool
+```
+
+The response contains pre-signed S3 URLs (valid for 1 hour) for every artefact:
+`final_blog_url`, `seo_metadata_url`, `linkedin_post_url`, and more.
+
+```bash
+# Download the final blog post
+FINAL_URL=$(curl -s "$API/jobs/$JOB_ID/outputs" | python3 -c "import sys,json; print(json.load(sys.stdin)['final_blog_url'])")
+curl -s "$FINAL_URL" > final-blog.md
+cat final-blog.md
+```
+
+---
+
+### Step 11 — Deploy the frontend (optional)
+
+```bash
+# Point the frontend at your deployed API
+echo "VITE_API_BASE_URL=$API" > frontend/.env.local
+
+# Install and build
+cd frontend
+npm install
+npm run build
+# Output is in frontend/dist/
+```
+
+The simplest hosting option is S3 + CloudFront. You can also run it locally
+against the live API:
+
+```bash
+npm run dev
+# → http://localhost:5173 (proxied to $API via Vite dev server)
+```
+
+---
+
+### Tearing Down
+
+```bash
+cd infra/environments/dev
+terraform destroy -var-file=terraform.tfvars
+```
+
+> **Note:** The S3 bucket will fail to destroy if it contains objects.
+> Empty it first: `aws s3 rm s3://<bucket-name> --recursive`
+
+---
+
+### Redeploying After Code Changes
+
+When you update Lambda handler or agent code:
+
+```bash
+# From repo root
+bash scripts/package_lambda.sh
+cd infra/environments/dev
+terraform apply -var-file=terraform.tfvars -auto-approve
+```
+
+Terraform detects the changed `source_code_hash` and updates only the affected
+Lambda functions — typically a 30–60 second operation.
 
 ---
 
@@ -229,10 +493,12 @@ The deploying IAM user/role needs:
 - `s3:*`
 - `states:*` (Step Functions)
 - `apigateway:*`
-- `iam:CreateRole`, `iam:PutRolePolicy`, `iam:PassRole`
+- `iam:CreateRole`, `iam:PutRolePolicy`, `iam:PassRole`, `iam:GetRole`, `iam:ListRolePolicies`, `iam:GetRolePolicy`, `iam:DeleteRolePolicy`
 - `logs:*`
 - `scheduler:*` (if EventBridge schedule is enabled)
-- `bedrock:InvokeModel` (for the Lambda execution role — Terraform grants this)
+- `bedrock:InvokeModel` (granted to Lambda execution roles by Terraform — your deploying role needs `iam:PassRole` to attach it)
+
+An admin role (as used above) covers all of these.
 
 ---
 
@@ -245,7 +511,7 @@ Key variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AWS_REGION` | `us-east-1` | AWS region |
-| `BEDROCK_MODEL_ID` | `anthropic.claude-3-5-sonnet-20241022-v2:0` | Model for all agents |
+| `BEDROCK_MODEL_ID` | `anthropic.claude-3-7-sonnet-20250219-v1:0` | Model for all agents |
 | `DYNAMODB_TABLE_NAME` | — | DynamoDB jobs table name |
 | `S3_BUCKET_NAME` | — | S3 artefacts bucket |
 | `STEP_FUNCTIONS_ARN` | — | State machine ARN (set after tf-apply) |
@@ -276,7 +542,7 @@ Reviewer feedback is stored on the job record for future reference.
 - **Single region** — no multi-region failover; artefacts replicate across AZs within one region.
 - **Lambda cold starts** — the Writer and Editor Lambdas (1 GB, 600s) may have 2–5s cold starts. Provisioned concurrency can mitigate this.
 - **No revision loop** — rejected jobs are marked failed; the pipeline does not automatically retry with feedback applied. See [future-enhancements.md](docs/future-enhancements.md).
-- **Bedrock model availability** — Claude 3.5 Sonnet must be enabled in your Bedrock account for the selected region.
+- **Bedrock model availability** — The configured model must be enabled in Bedrock model access before deploying (see Step 2 in the deployment guide above). Claude 3.7 Sonnet is the default.
 
 ---
 

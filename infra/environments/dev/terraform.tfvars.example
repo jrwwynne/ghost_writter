@@ -6,7 +6,7 @@ environment  = "dev"
 aws_region   = "us-east-1"
 aws_profile  = "default"
 
-bedrock_model_id = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+bedrock_model_id = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 
 # Paths to Lambda packages produced by: make package-lambda
 lambda_package_zip_path = "../../../lambda_package.zip"
